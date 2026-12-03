@@ -130,6 +130,7 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 .PRECIOUS: %.o
 
 UPROGS=\
+	$U/_appendtest\
 	$U/_fstest\
 	$U/_time\
 	$U/_ps\

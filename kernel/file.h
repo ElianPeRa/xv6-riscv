@@ -20,6 +20,7 @@ struct inode {
   uint inum;             // Inode number
   int ref;               // Reference count
   struct sleeplock lock; // protects everything below here
+  struct sleeplock alock;   // PA5 EC: serializes O_APPEND writes
   int valid;             // inode has been read from disk?
 
   short type; // copy of disk inode

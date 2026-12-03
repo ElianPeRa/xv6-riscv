@@ -139,7 +139,7 @@ filewrite(struct file *f, uint64 addr, int n)
   if (f->writable == 0 || n < 0)
     return -1;
 
-  if (f->type == FD_PIPE) {
+if (f->type == FD_PIPE) {
     ret = pipewrite(f->pipe, addr, n);
   } else if (f->type == FD_DEVICE) {
     if (f->major < 0 || f->major >= NDEV || !devsw[f->major].write)
@@ -152,6 +152,8 @@ filewrite(struct file *f, uint64 addr, int n)
     // and 2 blocks of slop for non-aligned writes.
     int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
     int i = 0;
+    if (f->append)                       // PA5 EC: (1) NEW
+      acquiresleep(&f->ip->alock);       // before any begin_op
     while (i < n) {
       int n1 = n - i;
       if (n1 > max)
@@ -159,7 +161,9 @@ filewrite(struct file *f, uint64 addr, int n)
 
       begin_op();
       ilock(f->ip);
-       if(f->append)//lines for PA5  to make every chunk of a big write go to the current end
+      // PA5: first chunk jumps to EOF; later chunks continue where the
+      // previous chunk ended so the record stays contiguous.
+      if (f->append && (i == 0 || f->off > f->ip->size))   // (2) CHANGED
         f->off = f->ip->size;
       if ((r = writei(f->ip, 1, addr + i, f->off, n1)) > 0)
         f->off += r;
@@ -172,6 +176,8 @@ filewrite(struct file *f, uint64 addr, int n)
       }
       i += r;
     }
+    if (f->append)                       // PA5 EC: (3) NEW
+      releasesleep(&f->ip->alock);
     ret = (i == n ? n : -1);
   } else {
     panic("filewrite");
