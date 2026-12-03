@@ -130,6 +130,7 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 .PRECIOUS: %.o
 
 UPROGS=\
+	$U/_fstest\
 	$U/_time\
 	$U/_ps\
 	$U/_prioritytest\
@@ -152,6 +153,7 @@ UPROGS=\
 	$U/_kill\
 	$U/_ln\
 	$U/_ls\
+	$U/_mv\
 	$U/_mkdir\
 	$U/_rm\
 	$U/_sh\

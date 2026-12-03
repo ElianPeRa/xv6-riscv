@@ -255,6 +255,167 @@ bad:
   return -1;
 }
 
+struct sleeplock renamelock;
+
+void
+renameinit(void)
+{
+  initsleeplock(&renamelock, "rename");
+}
+
+// Is this name "." or ".."?
+static int
+isdots(char *name)
+{
+  return namecmp(name, ".") == 0 || namecmp(name, "..") == 0;
+}
+
+// If anc is a proper ancestor of d, return the inum of anc's child
+// on the path from d up to anc (the "trap"). Otherwise return 0.
+// Caller holds renamelock and NO inode locks, so the tree can't move
+// and we can lock one directory at a time, like namex.
+static uint
+childtoward(struct inode *anc, struct inode *d)
+{
+  struct inode *cur = idup(d), *next;
+  uint prev = 0;
+
+  for(;;){
+    if(cur == anc){ iput(cur); return prev; }
+    if(cur->inum == ROOTINO){ iput(cur); return 0; }  // root's ".." is itself
+    ilock(cur);
+    next = dirlookup(cur, "..", 0);
+    prev = cur->inum;
+    iunlockput(cur);
+    if(next == 0) return 0;
+    cur = next;
+  }
+}
+
+static void
+lockparents(struct inode *dp1, struct inode *dp2, uint trap1, uint trap2)
+{
+  if(dp1 == dp2)          { ilock(dp1); }
+  else if(trap1)          { ilock(dp1); ilock(dp2); }  // dp1 is ancestor
+  else if(trap2)          { ilock(dp2); ilock(dp1); }  // dp2 is ancestor
+  else if(dp1->inum < dp2->inum) { ilock(dp1); ilock(dp2); }
+  else                    { ilock(dp2); ilock(dp1); }
+}
+
+static void
+lockchildren(struct inode *a, struct inode *b)
+{
+  if(b == 0)               { ilock(a); }
+  else if(a->inum < b->inum){ ilock(a); ilock(b); }
+  else                     { ilock(b); ilock(a); }
+}
+
+uint64
+sys_rename(void)
+{
+  char old[MAXPATH], new[MAXPATH], name1[DIRSIZ], name2[DIRSIZ];
+  struct inode *dp1 = 0, *dp2 = 0, *ip = 0, *ip2 = 0;
+  uint off1, off2, trap1 = 0, trap2 = 0;
+  struct dirent de;
+  int ret = -1;
+
+  if(argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  acquiresleep(&renamelock);
+
+  // ---- Phase 1: find both parents; no inode locks held after this
+  if((dp1 = nameiparent(old, name1)) == 0 ||
+     (dp2 = nameiparent(new, name2)) == 0)
+    goto out;                       // old's or new's parent doesn't exist
+  if(isdots(name1) || isdots(name2))
+    goto out;                       // ends in . or ..
+  if(dp1 != dp2){
+    trap1 = childtoward(dp1, dp2);
+    trap2 = childtoward(dp2, dp1);
+  }
+
+  // ---- Phase 2: lock parents, ancestor first
+  lockparents(dp1, dp2, trap1, trap2);
+
+  // ---- Phase 3: look up the children, do EVERY check
+  if(dp2->nlink == 0)                       // new's parent was rmdir'ed
+    goto unlockparents;
+  if((ip = dirlookup(dp1, name1, &off1)) == 0)
+    goto unlockparents;                     // old doesn't exist
+  ip2 = dirlookup(dp2, name2, &off2);       // 0 if new doesn't exist
+  if(ip2 == ip){ ret = 0; goto unlockparents; }      // same inode: no-op
+  if(trap1 && ip->inum == trap1)            // new inside old's subtree
+    goto unlockparents;
+  if(ip2 && trap2 && ip2->inum == trap2)    // target is old's ancestor
+    goto unlockparents;
+
+  lockchildren(ip, ip2);
+  if(ip2){
+    if((ip->type == T_DIR) != (ip2->type == T_DIR))
+      goto unlockall;                       // file <-> directory
+    if(ip2->type == T_DIR && !isdirempty(ip2))
+      goto unlockall;                       // non-empty directory
+  }
+
+  // ---- Phase 4: modify (all checks passed)
+  if(ip2 == 0){
+    // The only step that can fail (disk full), so it goes first.
+    if(dirlink(dp2, name2, ip->inum) < 0)
+      goto unlockall;
+  } else {
+    // Point the existing entry at ip.
+    memset(&de, 0, sizeof(de));
+    de.inum = ip->inum;
+    strncpy(de.name, name2, DIRSIZ);
+    if(writei(dp2, 0, (uint64)&de, off2, sizeof(de)) != sizeof(de))
+      panic("rename: replace");
+    if(ip2->type == T_DIR)
+      dp2->nlink--;                 // ip2's ".." no longer points at dp2
+    ip2->nlink--;                   // ip2 lost its name
+    iupdate(ip2);
+  }
+
+  // Remove the old name.
+  memset(&de, 0, sizeof(de));
+  if(writei(dp1, 0, (uint64)&de, off1, sizeof(de)) != sizeof(de))
+    panic("rename: erase");
+
+  // Directory moved to a different parent: fix ".." and both link counts.
+  if(ip->type == T_DIR && dp1 != dp2){
+    uint dotoff;
+    struct inode *pp = dirlookup(ip, "..", &dotoff);
+    if(pp == 0) panic("rename: no ..");
+    iput(pp);                       // just a reference to dp1; we only need dotoff
+    memset(&de, 0, sizeof(de));
+    de.inum = dp2->inum;
+    strncpy(de.name, "..", DIRSIZ);
+    if(writei(ip, 0, (uint64)&de, dotoff, sizeof(de)) != sizeof(de))
+      panic("rename: dotdot");
+    dp1->nlink--;
+    dp2->nlink++;
+  }
+  iupdate(dp1);
+  if(dp2 != dp1) iupdate(dp2);
+  ret = 0;
+
+unlockall:
+  iunlock(ip);
+  if(ip2) iunlock(ip2);
+unlockparents:
+  iunlock(dp1);
+  if(dp2 != dp1) iunlock(dp2);
+out:
+  if(ip)  iput(ip);
+  if(ip2) iput(ip2);                // frees ip2 here if nlink==0 and no open fds
+  if(dp1) iput(dp1);
+  if(dp2) iput(dp2);
+  releasesleep(&renamelock);
+  end_op();
+  return ret;
+}
+
 static struct inode *
 create(char *path, short type, short major, short minor)
 {
@@ -383,7 +544,7 @@ sys_open(void)
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
-
+  f->append = (omode & O_APPEND) != 0;//line for PA5
   if ((omode & O_TRUNC) && ip->type == T_FILE) {
     itrunc(ip);
   }
